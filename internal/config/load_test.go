@@ -170,3 +170,19 @@ func TestLoad_InvalidValueIsAnError(t *testing.T) {
 		t.Fatal("Load() error = nil, want a validation error for port 70000")
 	}
 }
+
+// TestLoad_UnsupportedStorageDriverIsRejected: SQLite is the only store, so
+// any other driver must fail at startup instead of silently using SQLite.
+func TestLoad_UnsupportedStorageDriverIsRejected(t *testing.T) {
+	clearEnvOverrides(t)
+
+	path := writeConfig(t, "storage:\n  driver: postgres\n")
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load() error = nil, want an error for driver: postgres")
+	}
+
+	t.Setenv("RELAY_STORAGE_DRIVER", "postgres")
+	if _, err := Load(writeConfig(t, "")); err == nil {
+		t.Fatal("Load() error = nil, want an error for RELAY_STORAGE_DRIVER=postgres")
+	}
+}
