@@ -226,10 +226,12 @@ environment variable always wins over the file.
 #### 5. Run Tests
 
 ```bash
-go test ./...
+go build ./...   # make sure it compiles
+go vet ./...     # static checks
+go test ./...    # run the test suite
 ```
 
-> Tests live beside the code they cover. See `CONTRIBUTING.md` before submitting a PR that adds functionality without tests.
+> Tests live beside the code they cover. If you add functionality, add `_test.go` coverage for it alongside your change.
 
 ### Configuration
 
@@ -763,11 +765,33 @@ Once your ThruBox Server is exposed to the internet:
 
 ---
 
+## 🛠️ Development
+
+### Communication
+
+Post your PR and issue updates in the [#thrubox channel](https://discord.com/channels/995968619034984528/1525382676964446258) on Discord.
+
+### Code Style
+
+This is a Go project that keeps runtime dependencies minimal: `net/http` from the standard library plus `github.com/mattn/go-sqlite3` and `gopkg.in/yaml.v3` (see `go.mod`). Discuss any new runtime dependency in an issue first. Run `gofmt`/`go vet` before committing, and keep the storage layer parameterized (no string-concatenated SQL) to avoid injection issues.
+
+### Releasing (maintainers)
+
+Releases follow [Semantic Versioning](https://semver.org/). Release notes are written as a GitHub draft release, and updating `VERSION` publishes it:
+
+1. On GitHub, go to **Releases → Draft a new release**, and name the draft and its tag after the new version, for example `v1.1.0`. Do not create the tag yet. Write the highlights for users: what changed, why it matters and anything they must do when upgrading (the v1.0.0 release is an example). Mermaid diagrams render. **Save it as a draft.**
+2. In a pull request, set `VERSION` to `1.1.0` and move the `[Unreleased]` entries in `CHANGELOG.md` under a new version heading.
+3. Merge to `main`. The **Version Release** workflow tags `v1.1.0` and publishes your draft on that tag, appending a "What's Changed" list of merged pull requests grouped by label (see `.github/release.yml`). It then builds and pushes the Docker image `ghcr.io/aossie-org/thrubox-server:1.1.0`, along with the `1.1` and `1` tags.
+
+Re-running the workflow (Actions → Version Release → Run workflow) is safe: it does nothing if the version is already published. Label pull requests (`backend`, `security`, `docker`, `documentation`, `dependencies`…) so they land in the right section, or add `skip-changelog` to leave one out.
+
+---
+
 ## 🙌 Contributing
 
 ⭐ Don't forget to star this repository if you find it useful! ⭐
 
-Thank you for considering contributing to this project! Contributions are highly appreciated and welcomed. To ensure smooth collaboration, please refer to our [Contribution Guidelines](./CONTRIBUTING.md).
+Please follow AOSSIE's [Contribution Guidelines](./CONTRIBUTING.md).
 
 ---
 
