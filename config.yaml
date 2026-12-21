@@ -3,7 +3,7 @@ server:
   host: "0.0.0.0"
 
 storage:
-  driver: "sqlite"
+  driver: "sqlite"          # Only "sqlite" is supported; anything else fails at startup
   path: "./data/relay.db"
 
 messages:

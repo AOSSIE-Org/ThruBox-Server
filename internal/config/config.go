@@ -205,6 +205,11 @@ func (c *Config) Validate() error {
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		return fmt.Errorf("invalid server port: %d", c.Server.Port)
 	}
+	// SQLite is the only store the relay has. Any other driver would be
+	// ignored and SQLite used anyway, so fail at startup instead.
+	if c.Storage.Driver != "sqlite" {
+		return fmt.Errorf("unsupported storage driver: %q (only \"sqlite\" is supported)", c.Storage.Driver)
+	}
 	if c.Messages.TTLDays < 0 {
 		return fmt.Errorf("invalid ttl_days: %d", c.Messages.TTLDays)
 	}
