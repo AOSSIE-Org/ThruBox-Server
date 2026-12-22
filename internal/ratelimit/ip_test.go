@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 )
 
@@ -248,5 +249,91 @@ func TestClientKey_IPv6RotationSharesBucketKey(t *testing.T) {
 	}
 	if k1 != "2001:db8:1111:2222::/64" {
 		t.Errorf("key = %q, want 2001:db8:1111:2222::/64", k1)
+	}
+}
+
+func TestExtractClientIPWithFallback(t *testing.T) {
+	cidrs, err := ParseTrustedProxies([]string{"10.0.0.0/8"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+
+	tests := []struct {
+		name       string
+		cidrs      []netip.Prefix
+		legacyHops int
+		remoteAddr string
+		xff        []string
+		wantKey    string
+	}{
+		{
+			name:       "CIDR mode takes priority over legacy hop count",
+			cidrs:      cidrs,
+			legacyHops: 2,
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"9.9.9.9, 198.51.100.4"},
+			wantKey:    "198.51.100.4",
+		},
+		{
+			name:       "legacy hop count works when CIDRs are empty",
+			cidrs:      nil,
+			legacyHops: 1,
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"9.9.9.9, 198.51.100.5"},
+			wantKey:    "198.51.100.5",
+		},
+		{
+			name:       "legacy hop count supports multiple header lines",
+			cidrs:      nil,
+			legacyHops: 2,
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"9.9.9.9, 198.51.100.6", "10.0.0.2"},
+			wantKey:    "198.51.100.6",
+		},
+		{
+			name:       "legacy hop count with too few hops falls back to peer",
+			cidrs:      nil,
+			legacyHops: 2,
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"198.51.100.6"},
+			wantKey:    "10.0.0.1",
+		},
+		{
+			name:       "legacy hop count rejects malformed entry",
+			cidrs:      nil,
+			legacyHops: 1,
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"not-an-ip"},
+			wantKey:    "10.0.0.1",
+		},
+		{
+			name:       "legacy hop count normalizes IPv6 to /64",
+			cidrs:      nil,
+			legacyHops: 1,
+			remoteAddr: "10.0.0.1:443",
+			xff:        []string{"2001:db8:abcd:1234::42"},
+			wantKey:    "2001:db8:abcd:1234::/64",
+		},
+		{
+			name:       "no CIDRs and zero legacy hops stays fail-closed",
+			cidrs:      nil,
+			legacyHops: 0,
+			remoteAddr: "203.0.113.9:1234",
+			xff:        []string{"9.9.9.9"},
+			wantKey:    "203.0.113.9",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/api/messages/alice", nil)
+			r.RemoteAddr = tc.remoteAddr
+			for _, v := range tc.xff {
+				r.Header.Add("X-Forwarded-For", v)
+			}
+			if got := ClientKeyWithFallback(r, tc.cidrs, tc.legacyHops); got != tc.wantKey {
+				t.Errorf("ClientKeyWithFallback() = %q, want %q", got, tc.wantKey)
+			}
+		})
 	}
 }

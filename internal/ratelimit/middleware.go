@@ -6,11 +6,14 @@ import (
 	"strconv"
 )
 
-// Middleware enforces route-classified rate limits using mux to identify the
-// matched route pattern before calling next.
+// Middleware enforces route-classified rate limits and optional per-flow
+// concurrency caps using mux to identify the matched route pattern before
+// calling next.
 //
-// GET/HEAD /health bypasses rate limiting completely. Allowed and rejected
-// non-exempt requests receive X-RateLimit-Limit, X-RateLimit-Remaining, and
+// GET/HEAD /health bypasses rate limiting completely. The per-client bucket is
+// checked before acquiring a global in-flight slot so already-limited clients
+// cannot drain shared concurrency capacity. Allowed and rejected non-exempt
+// requests receive X-RateLimit-Limit, X-RateLimit-Remaining, and
 // X-RateLimit-Reset headers; rejected requests also receive Retry-After and
 // HTTP 429 Too Many Requests.
 func (l *Limiter) Middleware(mux *http.ServeMux) func(http.Handler) http.Handler {
@@ -24,7 +27,7 @@ func (l *Limiter) Middleware(mux *http.ServeMux) func(http.Handler) http.Handler
 
 			var key string
 			if flow != FlowUnmatched {
-				key = ClientKey(r, l.trusted)
+				key = ClientKeyWithFallback(r, l.trusted, l.legacyProxies)
 			}
 
 			dec := l.Allow(flow, key)
@@ -35,23 +38,38 @@ func (l *Limiter) Middleware(mux *http.ServeMux) func(http.Handler) http.Handler
 
 			if !dec.Allowed {
 				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(dec.RetryAfter)))
-				if ok, suppressed := l.shouldLog(flow); ok {
-					logClient := key
-					if logClient == "" {
-						logClient = r.RemoteAddr
-					}
-					slog.Warn("rate limit exceeded",
-						"flow", string(flow),
-						"client", logClient,
-						"reason", "rate_limit",
-						"suppressed", suppressed,
-					)
-				}
+				l.logRejection(flow, key, r.RemoteAddr, "rate_limit")
 				http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 				return
 			}
 
+			release, ok := l.AcquireInflight(flow)
+			if !ok {
+				w.Header().Set("Retry-After", "1")
+				l.logRejection(flow, key, r.RemoteAddr, "inflight_cap")
+				http.Error(w, "server busy: too many concurrent requests", http.StatusTooManyRequests)
+				return
+			}
+			defer release()
+
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func (l *Limiter) logRejection(flow FlowClass, key, remoteAddr, reason string) {
+	ok, suppressed := l.shouldLog(flow, reason)
+	if !ok {
+		return
+	}
+	logClient := key
+	if logClient == "" {
+		logClient = remoteAddr
+	}
+	slog.Warn("rate limit exceeded",
+		"flow", string(flow),
+		"client", logClient,
+		"reason", reason,
+		"suppressed", suppressed,
+	)
 }

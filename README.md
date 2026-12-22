@@ -89,8 +89,8 @@ A simple, self-hostable relay server that acts as a **dumb encrypted mailbox**. 
 ```mermaid
 graph TD
     Client["Client / SDK"] -->|HTTP| MW0["CORS"]
-    MW0 --> MW1["API Key Middleware"]
-    MW1 --> MW2["Rate Limiter"]
+    MW0 --> MW1["Rate Limiter (Route + In-Flight)"]
+    MW1 --> MW2["API Key Middleware"]
     MW2 --> Mux["net/http ServeMux"]
     Mux -->|"POST /api/messages"| H1["Create Message"]
     Mux -->|"GET /api/messages/:address"| H2["Get by Address"]
@@ -246,17 +246,24 @@ Edit `config.yaml` or use environment variables:
 | Storage path | `storage.path` | `RELAY_STORAGE_PATH` | `./data/relay.db` |
 | Message TTL | `messages.ttl_days` | `RELAY_MESSAGES_TTL_DAYS` | `7` (0 = keep forever; the database then only grows) |
 | Max payload | `messages.max_payload_size` | `RELAY_MESSAGES_MAX_PAYLOAD_SIZE` | `524288` (500KB) |
-| Rate limit | `security.rate_limit` | `RELAY_SECURITY_RATE_LIMIT` | `30` req/min/IP |
-| Trusted proxies | `security.trusted_proxies` | `RELAY_SECURITY_TRUSTED_PROXIES` | `0` (ignore `X-Forwarded-For`) — see [Behind a reverse proxy](#behind-a-reverse-proxy) |
+| Rate limit enabled | `rate_limit.enabled` | `RELAY_RATE_LIMIT_ENABLED` | `true` (`false` disables limiting and allows `rpm: 0`) |
+| Max buckets | `rate_limit.max_buckets` | `RELAY_RATE_LIMIT_MAX_BUCKETS` | `50000` (30% write, 70% read) |
+| Cleanup interval | `rate_limit.cleanup_interval` | `RELAY_RATE_LIMIT_CLEANUP_INTERVAL` | `5m` |
+| Trusted proxy CIDRs | `rate_limit.trusted_proxies` | `RELAY_RATE_LIMIT_TRUSTED_PROXIES` | `[]` (ignore `X-Forwarded-For`) — see [Behind a reverse proxy](#behind-a-reverse-proxy) |
+| Write RPM / burst / in-flight | `rate_limit.flows.write.{rpm,burst,max_inflight}` | `RELAY_RATE_LIMIT_WRITE_{RPM,BURST,MAX_INFLIGHT}` | `30` / `10` / `8` |
+| Read RPM / burst / in-flight | `rate_limit.flows.read.{rpm,burst,max_inflight}` | `RELAY_RATE_LIMIT_READ_{RPM,BURST,MAX_INFLIGHT}` | `60` / `20` / `32` |
+| Rate limit *(legacy)* | `security.rate_limit` | `RELAY_SECURITY_RATE_LIMIT` | `30` (used if `flows.*.rpm` is unset) |
+| Trusted proxies *(legacy)* | `security.trusted_proxies` | `RELAY_SECURITY_TRUSTED_PROXIES` | `0` (hop-count fallback if `rate_limit.trusted_proxies` is empty) |
 | API key | `security.api_key` | `RELAY_SECURITY_API_KEY` | `` (disabled) |
 | CORS origins | `security.allowed_origins` | `RELAY_SECURITY_ALLOWED_ORIGINS` | `` (CORS disabled) |
 
 ### Behind a Reverse Proxy
 
-The rate limiter counts requests per client IP. Where that IP comes from depends on `security.trusted_proxies`:
+The rate limiter counts requests per client IP (and groups true IPv6 addresses by `/64` prefix). Configure `rate_limit.trusted_proxies` with the IP addresses or CIDRs of the reverse proxies directly in front of ThruBox (comma-separated in `RELAY_RATE_LIMIT_TRUSTED_PROXIES`):
 
-- **`0` (default)** — the address of whoever opened the connection. `X-Forwarded-For` and `X-Real-IP` are ignored, so a client cannot fake its IP. Use this when clients connect to ThruBox directly.
-- **`N`** — the relay sits behind `N` proxies, and the client IP is the `N`th entry from the **right** of `X-Forwarded-For`. Each proxy appends the address it received the request from, so the rightmost `N` entries were written by your proxies; anything further left came from the client and is never read.
+- **Empty `[]` (default)** — fail-closed: `X-Forwarded-For` and `X-Real-IP` are ignored, so a client cannot spoof its IP. Use this when clients connect to ThruBox directly.
+- **CIDR list (recommended)** — e.g. `["127.0.0.1/32", "::1/128"]`. Only when the connecting peer IP matches a trusted CIDR does ThruBox walk `X-Forwarded-For` right-to-left and pick the first valid IP outside the trusted list. Malformed hops stop the walk and fall back to the peer IP.
+- **Legacy hop count (`security.trusted_proxies`)** — still supported as a deprecated fallback when `rate_limit.trusted_proxies` is empty: `N` reads the `N`th entry from the right of `X-Forwarded-For`. Migrate to CIDR prefixes when possible.
 
 **Set this if you run behind a proxy.** With the default `0`, every request appears to come from the proxy's address, so all your users share one rate-limit bucket and get `429 Too Many Requests` together. This covers Nginx, Cloudflare Tunnel, Docker port publishing behind a proxy, and hosting platforms such as Render, Railway or Fly.io.
 

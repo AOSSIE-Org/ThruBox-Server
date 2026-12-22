@@ -13,6 +13,9 @@ func TestFlowConfigValidate(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "valid", cfg: FlowConfig{RPM: 30, Burst: 10}},
+		{name: "zero max_inflight allowed", cfg: FlowConfig{RPM: 30, Burst: 10, MaxInflight: 0}},
+		{name: "positive max_inflight allowed", cfg: FlowConfig{RPM: 30, Burst: 10, MaxInflight: 8}},
+		{name: "negative max_inflight rejected", cfg: FlowConfig{RPM: 30, Burst: 10, MaxInflight: -1}, wantErr: true},
 		{name: "zero rpm rejected", cfg: FlowConfig{RPM: 0, Burst: 10}, wantErr: true},
 		{name: "negative rpm rejected", cfg: FlowConfig{RPM: -5, Burst: 10}, wantErr: true},
 		{name: "zero burst rejected", cfg: FlowConfig{RPM: 30, Burst: 0}, wantErr: true},

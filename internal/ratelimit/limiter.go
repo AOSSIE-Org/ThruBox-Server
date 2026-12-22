@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,7 +15,11 @@ const (
 	DefaultMaxBuckets = 50000
 	// DefaultCleanupInterval is how often the background sweeper removes full buckets.
 	DefaultCleanupInterval = 5 * time.Minute
-	// defaultLogInterval throttles repeated 429 warning logs per flow.
+	// DefaultWriteMaxInflight conservatively caps concurrent SQLite writers.
+	DefaultWriteMaxInflight = 8
+	// DefaultReadMaxInflight caps concurrent reads (WAL handles parallel reads well).
+	DefaultReadMaxInflight = 32
+	// defaultLogInterval throttles repeated 429 warning logs per flow and reason.
 	defaultLogInterval = 10 * time.Second
 	// evictScanLimit bounds the idle-first search from the LRU tail so eviction stays O(1).
 	evictScanLimit = 64
@@ -22,22 +27,24 @@ const (
 
 // Config holds parameters for constructing a Limiter.
 type Config struct {
-	Write           FlowConfig
-	Read            FlowConfig
-	Unmatched       FlowConfig
-	MaxBuckets      int
-	CleanupInterval time.Duration
-	TrustedProxies  []netip.Prefix
-	LogInterval     time.Duration
-	Now             func() time.Time
+	Write                FlowConfig
+	Read                 FlowConfig
+	Unmatched            FlowConfig
+	MaxBuckets           int
+	CleanupInterval      time.Duration
+	TrustedProxies       []netip.Prefix
+	LegacyTrustedProxies int
+	LogInterval          time.Duration
+	Now                  func() time.Time
 }
 
 // DefaultConfig returns sensible starting defaults matching ThruBox Server's
-// baseline 30 RPM write limit, higher read polling headroom, and bounded memory.
+// baseline 30 RPM write limit, higher read polling headroom, bounded memory,
+// and conservative per-flow concurrency caps.
 func DefaultConfig() Config {
 	return Config{
-		Write:           FlowConfig{RPM: 30, Burst: 10},
-		Read:            FlowConfig{RPM: 60, Burst: 20},
+		Write:           FlowConfig{RPM: 30, Burst: 10, MaxInflight: DefaultWriteMaxInflight},
+		Read:            FlowConfig{RPM: 60, Burst: 20, MaxInflight: DefaultReadMaxInflight},
 		Unmatched:       FlowConfig{RPM: 30, Burst: 10},
 		MaxBuckets:      DefaultMaxBuckets,
 		CleanupInterval: DefaultCleanupInterval,
@@ -61,6 +68,9 @@ func (c Config) Validate() error {
 	}
 	if c.CleanupInterval <= 0 {
 		return fmt.Errorf("rate_limit.cleanup_interval must be > 0, got %s", c.CleanupInterval)
+	}
+	if c.LegacyTrustedProxies < 0 {
+		return fmt.Errorf("security.trusted_proxies must be >= 0, got %d", c.LegacyTrustedProxies)
 	}
 	if c.LogInterval < 0 {
 		return fmt.Errorf("rate_limit.log_interval must be >= 0, got %s", c.LogInterval)
@@ -183,18 +193,58 @@ func (t *logThrottler) allow(now time.Time) (bool, int64) {
 	return false, 0
 }
 
-// Limiter enforces route-classified, per-client token-bucket rate limits with
-// bounded memory and context-managed background cleanup.
+type inflightCap struct {
+	max     int64
+	current atomic.Int64
+}
+
+func (c *inflightCap) acquire() bool {
+	if c.max <= 0 {
+		return true
+	}
+	for {
+		cur := c.current.Load()
+		if cur >= c.max {
+			return false
+		}
+		if c.current.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (c *inflightCap) release() {
+	if c.max <= 0 {
+		return
+	}
+	c.current.Add(-1)
+}
+
+func (c *inflightCap) count() int64 {
+	return c.current.Load()
+}
+
+type logKey struct {
+	flow   FlowClass
+	reason string
+}
+
+// Limiter enforces route-classified, per-client token-bucket rate limits and
+// optional per-flow concurrency caps with bounded memory and context-managed
+// background cleanup.
 type Limiter struct {
-	write *bucketStore
-	read  *bucketStore
+	write         *bucketStore
+	read          *bucketStore
+	writeInflight inflightCap
+	readInflight  inflightCap
 
 	unmatchedMu sync.Mutex
 	unmatched   *bucket
 
-	trusted []netip.Prefix
-	now     func() time.Time
-	logs    map[FlowClass]*logThrottler
+	trusted       []netip.Prefix
+	legacyProxies int
+	now           func() time.Time
+	logs          map[logKey]*logThrottler
 }
 
 // New constructs a Limiter and starts its background sweeper goroutine, which
@@ -229,15 +279,20 @@ func New(ctx context.Context, cfg Config) (*Limiter, error) {
 	copy(trusted, cfg.TrustedProxies)
 
 	l := &Limiter{
-		write:     newBucketStore(cfg.Write, writeMax, nowFn),
-		read:      newBucketStore(cfg.Read, readMax, nowFn),
-		unmatched: newBucket("unmatched", cfg.Unmatched, nowFn()),
-		trusted:   trusted,
-		now:       nowFn,
-		logs: map[FlowClass]*logThrottler{
-			FlowWrite:     {interval: logInterval},
-			FlowRead:      {interval: logInterval},
-			FlowUnmatched: {interval: logInterval},
+		write:         newBucketStore(cfg.Write, writeMax, nowFn),
+		read:          newBucketStore(cfg.Read, readMax, nowFn),
+		writeInflight: inflightCap{max: int64(cfg.Write.MaxInflight)},
+		readInflight:  inflightCap{max: int64(cfg.Read.MaxInflight)},
+		unmatched:     newBucket("unmatched", cfg.Unmatched, nowFn()),
+		trusted:       trusted,
+		legacyProxies: cfg.LegacyTrustedProxies,
+		now:           nowFn,
+		logs: map[logKey]*logThrottler{
+			{FlowWrite, "rate_limit"}:     {interval: logInterval},
+			{FlowWrite, "inflight_cap"}:   {interval: logInterval},
+			{FlowRead, "rate_limit"}:      {interval: logInterval},
+			{FlowRead, "inflight_cap"}:    {interval: logInterval},
+			{FlowUnmatched, "rate_limit"}: {interval: logInterval},
 		},
 	}
 
@@ -247,6 +302,32 @@ func New(ctx context.Context, cfg Config) (*Limiter, error) {
 	go l.cleanupLoop(ctx, cfg.CleanupInterval)
 
 	return l, nil
+}
+
+// AcquireInflight attempts to claim an aggregate concurrency slot for flow.
+// Only FlowWrite and FlowRead are capped; exempt and unmatched requests never
+// consume global slots. Callers must invoke the returned release function via
+// defer when ok is true.
+func (l *Limiter) AcquireInflight(flow FlowClass) (release func(), ok bool) {
+	switch flow {
+	case FlowWrite:
+		if !l.writeInflight.acquire() {
+			return nil, false
+		}
+		return l.writeInflight.release, true
+	case FlowRead:
+		if !l.readInflight.acquire() {
+			return nil, false
+		}
+		return l.readInflight.release, true
+	default:
+		return func() {}, true
+	}
+}
+
+// InflightStats returns the current active in-flight counts for write and read flows.
+func (l *Limiter) InflightStats() (writeInflight, readInflight int64) {
+	return l.writeInflight.count(), l.readInflight.count()
 }
 
 // Allow evaluates a single request for flow and clientKey.
@@ -277,8 +358,8 @@ func (l *Limiter) Stats() (writeBuckets, readBuckets int) {
 	return l.write.len(), l.read.len()
 }
 
-func (l *Limiter) shouldLog(flow FlowClass) (bool, int64) {
-	t, ok := l.logs[flow]
+func (l *Limiter) shouldLog(flow FlowClass, reason string) (bool, int64) {
+	t, ok := l.logs[logKey{flow: flow, reason: reason}]
 	if !ok {
 		return true, 0
 	}

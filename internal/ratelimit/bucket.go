@@ -6,20 +6,26 @@ import (
 	"time"
 )
 
-// FlowConfig configures a continuous token bucket for a flow class.
+// FlowConfig configures a continuous token bucket and optional concurrency cap
+// for a flow class.
 type FlowConfig struct {
-	RPM   int
-	Burst int
+	RPM         int
+	Burst       int
+	MaxInflight int
 }
 
 // Validate checks that RPM and Burst are positive so token math is well-defined
-// and Retry-After can never overflow or turn negative.
+// and Retry-After can never overflow or turn negative, and that MaxInflight is
+// non-negative (0 disables the concurrency cap for the flow).
 func (c FlowConfig) Validate(name string) error {
 	if c.RPM < 1 {
 		return fmt.Errorf("rate_limit.%s.rpm must be >= 1, got %d", name, c.RPM)
 	}
 	if c.Burst < 1 {
 		return fmt.Errorf("rate_limit.%s.burst must be >= 1, got %d", name, c.Burst)
+	}
+	if c.MaxInflight < 0 {
+		return fmt.Errorf("rate_limit.%s.max_inflight must be >= 0, got %d", name, c.MaxInflight)
 	}
 	return nil
 }

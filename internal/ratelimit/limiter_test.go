@@ -304,3 +304,186 @@ func TestLimiter_ConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLimiter_MaxInflightDistributedFlood(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.Write = FlowConfig{RPM: 60, Burst: 5, MaxInflight: 1}
+	lim, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	mux := newTestMux()
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/messages" {
+			close(entered)
+			<-release
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	h := lim.Middleware(mux)(backend)
+
+	done := make(chan int, 1)
+	go func() {
+		r := httptest.NewRequest(http.MethodPost, "/api/messages", nil)
+		r.RemoteAddr = "198.51.100.1:1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		done <- rec.Code
+	}()
+
+	<-entered
+
+	// Second distinct IP passes its own token bucket, then hits max_inflight=1.
+	r2 := httptest.NewRequest(http.MethodPost, "/api/messages", nil)
+	r2.RemoteAddr = "198.51.100.2:1234"
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, r2)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("overflow POST status = %d, want 429", rec2.Code)
+	}
+	if rec2.Header().Get("Retry-After") != "1" {
+		t.Errorf("Retry-After = %q, want 1", rec2.Header().Get("Retry-After"))
+	}
+
+	// /health and unmatched requests never consume write in-flight slots.
+	for _, target := range []string{"/health", "/missing"} {
+		r := httptest.NewRequest(http.MethodGet, target, nil)
+		r.RemoteAddr = "198.51.100.3:1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code == http.StatusTooManyRequests {
+			t.Errorf("%s should not be blocked by write max_inflight", target)
+		}
+	}
+
+	close(release)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("first POST status = %d, want 200", code)
+	}
+
+	if w, r := lim.InflightStats(); w != 0 || r != 0 {
+		t.Errorf("inflight stats after completion = (%d, %d), want (0, 0)", w, r)
+	}
+}
+
+func TestLimiter_MaxInflightReleasedOnPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.Write = FlowConfig{RPM: 60, Burst: 5, MaxInflight: 1}
+	lim, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	mux := newTestMux()
+	panicker := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic("boom")
+	})
+	h := lim.Middleware(mux)(panicker)
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic")
+			}
+		}()
+		r := httptest.NewRequest(http.MethodPost, "/api/messages", nil)
+		r.RemoteAddr = "198.51.100.1:1234"
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}()
+
+	if w, r := lim.InflightStats(); w != 0 || r != 0 {
+		t.Errorf("inflight stats after panic = (%d, %d), want (0, 0)", w, r)
+	}
+}
+
+func TestLimiter_DistinctLogThrottlersPerReason(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clk := &fakeClock{now: time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)}
+	cfg := DefaultConfig()
+	cfg.Now = clk.Now
+	lim, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if ok, _ := lim.shouldLog(FlowWrite, "rate_limit"); !ok {
+		t.Fatal("first rate_limit log should be allowed")
+	}
+	if ok, _ := lim.shouldLog(FlowWrite, "inflight_cap"); !ok {
+		t.Fatal("first inflight_cap log should not be suppressed by rate_limit log")
+	}
+	if ok, _ := lim.shouldLog(FlowWrite, "rate_limit"); ok {
+		t.Fatal("second immediate rate_limit log should be suppressed")
+	}
+}
+
+func TestLimiter_MiddlewareOrderCORSBeforeRateLimiterBeforeAPIKey(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := DefaultConfig()
+	cfg.Write = FlowConfig{RPM: 60, Burst: 1, MaxInflight: 1}
+	lim, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	mux := newTestMux()
+	chain := http.Handler(mux)
+	chain = middleware.APIKeyAuth("secret")(chain)
+	chain = lim.Middleware(mux)(chain)
+	chain = middleware.CORS([]string{"https://app.example.com"}, true)(chain)
+
+	// Preflight bypasses both RateLimiter and APIKeyAuth.
+	pre := httptest.NewRequest(http.MethodOptions, "/api/messages", nil)
+	pre.Header.Set("Origin", "https://app.example.com")
+	pre.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	preRec := httptest.NewRecorder()
+	chain.ServeHTTP(preRec, pre)
+	if preRec.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", preRec.Code)
+	}
+
+	// First invalid-key request gets 401 and consumes the client's write token.
+	bad1 := httptest.NewRequest(http.MethodPost, "/api/messages", nil)
+	bad1.RemoteAddr = "203.0.113.50:1234"
+	bad1.Header.Set("X-API-Key", "wrong")
+	bad1Rec := httptest.NewRecorder()
+	chain.ServeHTTP(bad1Rec, bad1)
+	if bad1Rec.Code != http.StatusUnauthorized {
+		t.Fatalf("first bad key status = %d, want 401", bad1Rec.Code)
+	}
+	if w, r := lim.InflightStats(); w != 0 || r != 0 {
+		t.Errorf("401 leaked inflight slot: (%d, %d)", w, r)
+	}
+
+	// Second invalid-key request is stopped by RateLimiter with 429 before auth.
+	bad2 := httptest.NewRequest(http.MethodPost, "/api/messages", nil)
+	bad2.RemoteAddr = "203.0.113.50:1234"
+	bad2.Header.Set("X-API-Key", "wrong")
+	bad2Rec := httptest.NewRecorder()
+	chain.ServeHTTP(bad2Rec, bad2)
+	if bad2Rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second bad key status = %d, want 429", bad2Rec.Code)
+	}
+
+	// /health remains exempt even with API key enabled.
+	health := httptest.NewRequest(http.MethodGet, "/health", nil)
+	health.RemoteAddr = "203.0.113.50:1234"
+	healthRec := httptest.NewRecorder()
+	chain.ServeHTTP(healthRec, health)
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", healthRec.Code)
+	}
+}

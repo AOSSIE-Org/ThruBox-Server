@@ -97,14 +97,61 @@ func ExtractClientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
 	return peer
 }
 
+// ExtractClientIPWithFallback uses CIDR-based extraction whenever trusted is
+// non-empty. If trusted is empty and legacyHops > 0, it falls back to reading
+// the legacyHops-th X-Forwarded-For entry from the right so existing hop-count
+// deployments keep working during migration. Otherwise it ignores forwarding
+// headers and returns the normalized direct peer address.
+func ExtractClientIPWithFallback(r *http.Request, trusted []netip.Prefix, legacyHops int) netip.Addr {
+	if len(trusted) > 0 || legacyHops <= 0 {
+		return ExtractClientIP(r, trusted)
+	}
+
+	peer := parsePeerAddr(r.RemoteAddr)
+	if !peer.IsValid() {
+		return peer
+	}
+
+	headers := r.Header.Values("X-Forwarded-For")
+	if len(headers) == 0 {
+		return peer
+	}
+
+	var hops []string
+	for _, h := range headers {
+		for _, part := range strings.Split(h, ",") {
+			hops = append(hops, strings.TrimSpace(part))
+		}
+	}
+	if len(hops) < legacyHops {
+		return peer
+	}
+
+	addr, err := netip.ParseAddr(hops[len(hops)-legacyHops])
+	if err != nil || addr.Zone() != "" {
+		return peer
+	}
+	return addr.Unmap()
+}
+
 // ClientKey returns the normalized bucket key for r's client address.
 // True IPv6 addresses (after unmapping IPv4-mapped IPv6) are grouped by their
 // masked /64 prefix so rotating host bits cannot bypass rate limits.
 func ClientKey(r *http.Request, trusted []netip.Prefix) string {
-	addr := ExtractClientIP(r, trusted)
+	return formatClientKey(ExtractClientIP(r, trusted), r.RemoteAddr)
+}
+
+// ClientKeyWithFallback returns the normalized bucket key using CIDR matching
+// when trusted is non-empty, or legacy hop-count extraction when trusted is
+// empty and legacyHops > 0.
+func ClientKeyWithFallback(r *http.Request, trusted []netip.Prefix, legacyHops int) string {
+	return formatClientKey(ExtractClientIPWithFallback(r, trusted, legacyHops), r.RemoteAddr)
+}
+
+func formatClientKey(addr netip.Addr, rawRemoteAddr string) string {
 	if !addr.IsValid() {
-		if r.RemoteAddr != "" {
-			return r.RemoteAddr
+		if rawRemoteAddr != "" {
+			return rawRemoteAddr
 		}
 		return "unknown"
 	}
