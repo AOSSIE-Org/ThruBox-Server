@@ -12,6 +12,7 @@ import (
 	"github.com/AOSSIE-Org/ThruBox-Server/internal/config"
 	"github.com/AOSSIE-Org/ThruBox-Server/internal/handler"
 	"github.com/AOSSIE-Org/ThruBox-Server/internal/middleware"
+	"github.com/AOSSIE-Org/ThruBox-Server/internal/ratelimit"
 	"github.com/AOSSIE-Org/ThruBox-Server/internal/store"
 )
 
@@ -92,19 +93,81 @@ func main() {
 	mux.HandleFunc("POST /api/messages", msgHandler.HandleCreate)
 	mux.HandleFunc("GET /api/messages/{address}", msgHandler.HandleGetByAddress)
 
-	// Apply middleware chain: CORS → API Key → Rate Limiter → Router
+	// Apply middleware chain: CORS → Rate Limiter → API Key → Router
 	//
-	// CORS is outermost on purpose. A browser preflight is an OPTIONS request
-	// with no custom headers, so it carries no X-API-Key; if APIKeyAuth ran
-	// first every preflight would 401 and the real request would never be
-	// sent. CORS answers the preflight itself and lets everything else fall
-	// through to authentication as normal.
-	rateLimiter := middleware.NewRateLimiter(cfg.Security.RateLimit, cfg.Security.TrustedProxies)
-	defer rateLimiter.Stop()
+	// CORS is outermost so browser preflights (OPTIONS without X-API-Key) are
+	// answered before auth or rate limiting. Rate limiting runs before
+	// APIKeyAuth so invalid-key floods are limited before reaching auth or
+	// handlers, while GET/HEAD /health stays exempt in both layers.
+	var limiter *ratelimit.Limiter
+	if cfg.RateLimit.Enabled {
+		trustedProxies, err := cfg.RateLimit.ParsedTrustedProxies()
+		if err != nil {
+			slog.Error("invalid rate_limit.trusted_proxies", "error", err)
+			os.Exit(1)
+		}
+		cleanupInterval, err := cfg.RateLimit.CleanupDuration()
+		if err != nil {
+			slog.Error("invalid rate_limit.cleanup_interval", "error", err)
+			os.Exit(1)
+		}
+
+		proxyMode := "none"
+		if len(trustedProxies) > 0 {
+			proxyMode = "cidrs"
+		} else if cfg.Security.TrustedProxies > 0 {
+			proxyMode = "legacy_hops"
+			slog.Warn("using deprecated security.trusted_proxies hop count; migrate to rate_limit.trusted_proxies CIDRs",
+				"legacy_hops", cfg.Security.TrustedProxies,
+			)
+		}
+
+		rlCtx, rlCancel := context.WithCancel(context.Background())
+		defer rlCancel()
+
+		defaults := ratelimit.DefaultConfig()
+		limiter, err = ratelimit.New(rlCtx, ratelimit.Config{
+			Write: ratelimit.FlowConfig{
+				RPM:         cfg.RateLimit.Flows.Write.RPM,
+				Burst:       cfg.RateLimit.Flows.Write.Burst,
+				MaxInflight: cfg.RateLimit.Flows.Write.MaxInflight,
+			},
+			Read: ratelimit.FlowConfig{
+				RPM:         cfg.RateLimit.Flows.Read.RPM,
+				Burst:       cfg.RateLimit.Flows.Read.Burst,
+				MaxInflight: cfg.RateLimit.Flows.Read.MaxInflight,
+			},
+			Unmatched:            defaults.Unmatched,
+			MaxBuckets:           cfg.RateLimit.MaxBuckets,
+			CleanupInterval:      cleanupInterval,
+			TrustedProxies:       trustedProxies,
+			LegacyTrustedProxies: cfg.Security.TrustedProxies,
+		})
+		if err != nil {
+			slog.Error("failed to initialize rate limiter", "error", err)
+			os.Exit(1)
+		}
+
+		slog.Info("rate limiter enabled",
+			"max_buckets", cfg.RateLimit.MaxBuckets,
+			"cleanup_interval", cleanupInterval.String(),
+			"proxy_mode", proxyMode,
+			"write_rpm", cfg.RateLimit.Flows.Write.RPM,
+			"write_burst", cfg.RateLimit.Flows.Write.Burst,
+			"write_max_inflight", cfg.RateLimit.Flows.Write.MaxInflight,
+			"read_rpm", cfg.RateLimit.Flows.Read.RPM,
+			"read_burst", cfg.RateLimit.Flows.Read.Burst,
+			"read_max_inflight", cfg.RateLimit.Flows.Read.MaxInflight,
+		)
+	} else {
+		slog.Warn("rate limiting disabled (rate_limit.enabled=false): server is unprotected against request floods")
+	}
 
 	var h http.Handler = mux
-	h = rateLimiter.Middleware(h)
 	h = middleware.APIKeyAuth(cfg.Security.APIKey)(h)
+	if limiter != nil {
+		h = limiter.Middleware(mux)(h)
+	}
 	h = middleware.CORS(cfg.Security.AllowedOrigins, cfg.Security.APIKey != "")(h)
 
 	if len(cfg.Security.AllowedOrigins) > 0 {

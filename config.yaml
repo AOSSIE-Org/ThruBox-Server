@@ -11,14 +11,10 @@ messages:
   max_payload_size: 524288  # 500KB max payload
 
 security:
-  rate_limit: 30   # Requests per minute per IP
-
-  # Reverse proxies in front of the relay. 0 (the default) ignores
-  # X-Forwarded-For and rate-limits by the connecting address. Behind one
-  # proxy (Nginx, Cloudflare Tunnel, a hosting platform's load balancer) set 1,
-  # or every client shares the proxy's rate-limit bucket. Do not set it higher
-  # than the real number of proxies: that lets clients pick their own IP.
-  trusted_proxies: 0
+  # Deprecated legacy settings (kept for backwards compatibility when the new
+  # rate_limit section below is not explicitly configured):
+  #   rate_limit: 30
+  #   trusted_proxies: 0
   api_key: ""      # Optional: if set, all requests must include X-API-Key header
 
   # CORS allowlist for browsers calling the relay directly (no reverse proxy).
@@ -27,3 +23,26 @@ security:
   #   allowed_origins:
   #     - "https://app.example.com"
   allowed_origins: []
+
+rate_limit:
+  enabled: true             # Set false to disable rate limiting (allows rpm: 0)
+  max_buckets: 50000        # Total tracked client buckets (30% write, 70% read)
+  cleanup_interval: "5m"    # How often fully refilled buckets are swept
+
+  # Trusted reverse proxy IPs/CIDRs. Empty (the default) ignores X-Forwarded-For
+  # and rate-limits by the connecting address (fail-closed).
+  # Examples (uncomment only the proxies that sit directly in front of ThruBox):
+  #   trusted_proxies:
+  #     - "127.0.0.1/32"
+  #     - "::1/128"
+  trusted_proxies: []
+
+  flows:
+    write:
+      rpm: 30               # Requests/min/client for POST /api/messages
+      burst: 10             # Maximum burst tokens
+      max_inflight: 8       # Max simultaneous writes (0 = unlimited)
+    read:
+      rpm: 60               # Requests/min/client for GET /api/messages/{address}
+      burst: 20             # Maximum burst tokens
+      max_inflight: 32      # Max simultaneous reads (0 = unlimited)

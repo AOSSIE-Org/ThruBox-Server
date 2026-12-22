@@ -79,6 +79,12 @@ func TestCORS_AllowedOriginOnSimpleRequest(t *testing.T) {
 	if got, want := rec.Header().Get("Vary"), "Origin"; got != want {
 		t.Errorf("Vary = %q, want %q", got, want)
 	}
+	exposed := rec.Header().Get("Access-Control-Expose-Headers")
+	for _, h := range []string{"Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset"} {
+		if !strings.Contains(exposed, h) {
+			t.Errorf("Access-Control-Expose-Headers = %q, want it to include %s", exposed, h)
+		}
+	}
 }
 
 func TestCORS_PreflightIsAnsweredDirectly(t *testing.T) {
