@@ -14,6 +14,10 @@ const preflightMaxAge = 600
 // corsWildcard allows any origin. Configuring it is opt-in.
 const corsWildcard = "*"
 
+// exposeHeaders lists response headers browser clients are permitted to read.
+// Rate-limit headers must be exposed explicitly or fetch() hides them.
+const exposeHeaders = "Retry-After, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset"
+
 // allowedMethods mirrors the routes registered in cmd/relay: GET /health,
 // POST /api/messages and GET /api/messages/{address}.
 var allowedMethods = []string{
@@ -96,6 +100,7 @@ func CORS(allowOrigins []string, requireAPIKey bool) func(http.Handler) http.Han
 				return
 			}
 
+			w.Header().Set("Access-Control-Expose-Headers", exposeHeaders)
 			next.ServeHTTP(w, r)
 		})
 	}
